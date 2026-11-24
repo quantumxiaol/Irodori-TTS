@@ -24,7 +24,7 @@ from .config import ModelConfig, merge_dataclass_overrides
 from .duration import build_duration_features
 from .lora import checkpoint_state_uses_lora, is_lora_adapter_dir, load_lora_adapter
 from .meanflow import sample_euler_meanflow
-from .model import TextToLatentRFDiT
+from .model import EncodedConditions, TextToLatentRFDiT
 from .quantization import (
     is_torchao_quantized_state_dict,
     parse_quantization_metadata,
@@ -99,7 +99,9 @@ def default_runtime_device() -> str:
 def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
     resolved = resolve_runtime_device(device)
     if resolved.type in ("cuda", "xpu"):
-        return ["fp32", "bf16"]
+        return ["fp32", "bf16", "fp16"]
+    if resolved.type == "mps":
+        return ["fp32", "fp16"]
     return ["fp32"]
 
 
@@ -171,19 +173,14 @@ def find_flattening_point(
     if total_steps <= 0 or window_size <= 0:
         return total_steps
 
-    pad = torch.zeros(
-        (window_size, latent.shape[1]),
-        device=latent.device,
-        dtype=latent.dtype,
+    # One reduction per statistic and one device read, including the final padded windows.
+    padded = torch.cat([latent, latent.new_zeros((window_size - 1, latent.shape[1]))])
+    windows = padded.unfold(0, window_size, 1)
+    flat = (windows.std(dim=(1, 2), unbiased=False) < std_threshold) & (
+        (windows.mean(dim=(1, 2)) - target_value).abs() < mean_threshold
     )
-    padded = torch.cat([latent, pad], dim=0)
-    for i in range(padded.shape[0] - window_size):
-        window = padded[i : i + window_size]
-        window_std = window.std(unbiased=False)
-        window_mean = window.mean()
-        if window_std < std_threshold and torch.abs(window_mean - target_value) < mean_threshold:
-            return int(i)
-    return total_steps
+    # A final sentinel makes the first true index equal T when no window matched.
+    return int(torch.cat([flat, flat.new_ones(1)]).int().argmax().item())
 
 
 @dataclass(frozen=True)
@@ -200,6 +197,9 @@ class RuntimeKey:
     compile_dynamic: bool = False
     # Avoid rare long tokens of the v4 Small text tokenizer (see token_split.py).
     split_rare_tokens: bool = True
+    compile_backend: str = "inductor"
+    compact_context: bool = False
+    watermark: bool = True
 
 
 @dataclass
@@ -249,6 +249,8 @@ class SamplingRequest:
     tail_std_threshold: float = 0.05
     tail_mean_threshold: float = 0.1
     lora_adapter: str | None = None
+    cache_reference: bool = True
+    reference_content_hash: str | None = None
 
 
 @dataclass
@@ -338,12 +340,13 @@ class _RequestPlan:
     latent_steps: int = 0
     target_samples: int = 0
     patched_steps: int = 0
+    encoded_conditions: EncodedConditions | None = None
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     """Right-pad along dim 1 with zeros (False for masks) and concatenate along dim 0."""
-    if tensors[0] is None:
-        return None
+    if len(tensors) == 1 or tensors[0] is None:
+        return tensors[0]
     width = max(t.shape[1] for t in tensors)
     return torch.cat(
         [
@@ -358,12 +361,13 @@ def _maybe_compile_inference_model(
     *,
     enabled: bool,
     dynamic: bool,
+    backend: str = "inductor",
 ) -> TextToLatentRFDiT:
     if not enabled:
         return model
     if not hasattr(torch, "compile"):
         raise RuntimeError("compile_model=True requires torch.compile (PyTorch 2+).")
-    compile_kwargs = {"dynamic": bool(dynamic)}
+    compile_kwargs = {"dynamic": bool(dynamic), "backend": backend}
     model.encode_conditions = torch.compile(model.encode_conditions, **compile_kwargs)
     model.build_context_kv_cache = torch.compile(model.build_context_kv_cache, **compile_kwargs)
     model.forward_with_encoded_conditions = torch.compile(
@@ -379,14 +383,28 @@ def _move_inference_module(
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.nn.Module:
-    module.to(device=device)
+    # T5Gemma2 residuals overflow FP16 even on short v4-Large inputs.
+    # Preserve its FP32 encoder; the condition projector casts into the DiT dtype.
+    backbone = getattr(module, "pretrained_text_backbone", None)
+    protected = set()
+    if (
+        dtype == torch.float16
+        and backbone is not None
+        and backbone.config_dict.get("model_type") == "t5gemma2"
+    ):
+        protected = set(backbone.modules())
+    if dtype != torch.float16:
+        # Preserve the device-first loading path for existing quantized checkpoints.
+        module.to(device=device)
     with torch.no_grad():
-        for param in module.parameters():
-            if param.is_floating_point() and param.dtype != dtype:
-                param.data = param.data.to(device=device, dtype=dtype)
-                if param.grad is not None:
-                    param.grad.data = param.grad.data.to(device=device, dtype=dtype)
         for child in module.modules():
+            if child in protected:
+                continue
+            for param in child.parameters(recurse=False):
+                if param.is_floating_point() and param.dtype != dtype:
+                    param.data = param.data.to(dtype=dtype)
+                    if param.grad is not None:
+                        param.grad.data = param.grad.data.to(dtype=dtype)
             for name, buffer in child._buffers.items():
                 if buffer is None:
                     continue
@@ -394,18 +412,20 @@ def _move_inference_module(
                     child._buffers[name] = buffer.to(device=device, dtype=dtype)
                 elif buffer.device != device:
                     child._buffers[name] = buffer.to(device=device)
-    return module
+    return module.to(device=device)
 
 
 def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
     mode = str(precision).strip().lower()
     if mode == "fp32":
         return torch.float32
+    if mode == "fp16":
+        return torch.float16
     if mode == "bf16":
         if device.type not in ("cuda", "xpu"):
             raise ValueError("precision='bf16' currently requires CUDA or XPU device.")
         return torch.bfloat16
-    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16.")
+    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, fp16, bf16.")
 
 
 def resolve_cfg_scales(
@@ -712,9 +732,11 @@ class InferenceRuntime:
         self.default_text_max_len = default_text_max_len
         self.default_caption_max_len = default_caption_max_len
         self.default_max_ref_seconds = float(default_max_ref_seconds)
-        self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
+        self.watermarker = SilentCipherWatermarker(
+            device=str(self.codec_device), enabled=key.watermark
+        )
         self._infer_lock = threading.Lock()
-        self._model_dtype = next(self.model.parameters()).dtype
+        self._model_dtype = self.model.dtype
         self._lora_adapter_names: dict[str, str] = {}
         self._reference_latents: OrderedDict[tuple, tuple[torch.Tensor, list[str]]] = OrderedDict()
 
@@ -751,13 +773,13 @@ class InferenceRuntime:
             model_state,
             assign=model_cfg.use_pretrained_text_encoder or quantized_model,
         )
-        model = model.to(model_device)
         model = _move_inference_module(model, device=model_device, dtype=model_dtype)
         model.eval()
         model = _maybe_compile_inference_model(
             model,
             enabled=bool(key.compile_model),
             dynamic=bool(key.compile_dynamic),
+            backend=key.compile_backend,
         )
 
         text_tokenizer_source, text_tokenizer_is_local = _resolve_tokenizer_source(
@@ -938,7 +960,7 @@ class InferenceRuntime:
         batch_size: int,
         messages: list[str],
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        runtime_dtype = next(self.model.parameters()).dtype
+        runtime_dtype = self.model.dtype
         max_ref_seconds = (
             self.default_max_ref_seconds
             if req.max_ref_seconds is None
@@ -1017,18 +1039,20 @@ class InferenceRuntime:
                 )
         else:
             key = _reference_latent_key(req, wav_paths, max_ref_seconds)
-            if key in self._reference_latents:
+            if req.cache_reference and key in self._reference_latents:
                 self._reference_latents.move_to_end(key)
+                ref_latent, branch_messages = self._reference_latents[key]
             else:
-                self._reference_latents[key] = self._encode_reference_wavs(
+                ref_latent, branch_messages = self._encode_reference_wavs(
                     req=req,
                     wav_paths=wav_paths,
                     max_ref_seconds=max_ref_seconds,
                     max_ref_latent_steps=max_ref_latent_steps,
                 )
-                if len(self._reference_latents) > _REFERENCE_LATENT_CACHE_SIZE:
-                    self._reference_latents.popitem(last=False)
-            ref_latent, branch_messages = self._reference_latents[key]
+                if req.cache_reference:
+                    self._reference_latents[key] = ref_latent, branch_messages
+                    if len(self._reference_latents) > _REFERENCE_LATENT_CACHE_SIZE:
+                        self._reference_latents.popitem(last=False)
             messages.extend(branch_messages)
 
         if max_ref_latent_steps is not None and ref_latent.shape[1] > max_ref_latent_steps:
@@ -1136,7 +1160,7 @@ class InferenceRuntime:
                 "Use exactly one speaker conditioning source."
             )
 
-        runtime_dtype = next(self.model.parameters()).dtype
+        runtime_dtype = self.model.dtype
         speaker_embedding = load_speaker_inversion_payload(req.ref_embed)["speaker_embedding"]
         state, mask = speaker_inversion_batch_tensors(
             speaker_embedding,
@@ -1228,6 +1252,12 @@ class InferenceRuntime:
             for plan in plans:
                 plan.messages.extend(lora_messages)
                 plan.stage_timings.extend(lora_timings)
+            # Batched RF encodes the joined, right-padded inputs together.
+            reuse_for_rf = len(plans) == 1 and self.model_cfg.flow_parameterization != "meanflow"
+            conditions = (
+                self._prepare_request_conditions(plan, log_fn=_log, reuse_for_rf=reuse_for_rf)
+                for plan in plans
+            )
             (
                 text_ids,
                 text_mask,
@@ -1237,13 +1267,7 @@ class InferenceRuntime:
                 speaker_mask_override,
                 ref_latent,
                 ref_mask,
-            ) = (
-                _right_pad_cat(list(rows))
-                for rows in zip(
-                    *(self._prepare_request_conditions(plan, log_fn=_log) for plan in plans),
-                    strict=True,
-                )
-            )
+            ) = (_right_pad_cat(list(rows)) for rows in zip(*conditions, strict=True))
 
             first = plans[0]
             if len(plans) == 1:
@@ -1297,6 +1321,8 @@ class InferenceRuntime:
                 )
             else:
                 z_patched = sample_euler_rf_cfg(
+                    encoded_conditions=first.encoded_conditions,
+                    compact_context=self.key.compact_context,
                     model=self.model,
                     text_input_ids=text_ids,
                     text_mask=text_mask,
@@ -1540,6 +1566,7 @@ class InferenceRuntime:
         self,
         plan: _RequestPlan,
         *,
+        reuse_for_rf: bool,
         log_fn: Callable[[str], None],
     ) -> tuple[torch.Tensor | None, ...]:
         req = plan.req
@@ -1643,14 +1670,7 @@ class InferenceRuntime:
                 max_text_len=text_max_len,
                 has_speaker=has_speaker_duration,
             ).to(self.model_device)
-            (
-                duration_text_state,
-                duration_text_mask,
-                duration_speaker_state,
-                _duration_speaker_mask,
-                _duration_caption_state,
-                _duration_caption_mask,
-            ) = self.model.encode_conditions(
+            encoded = self.model.encode_conditions(
                 text_input_ids=text_ids,
                 text_mask=text_mask,
                 ref_latent=ref_latent,
@@ -1661,6 +1681,16 @@ class InferenceRuntime:
                 speaker_mask_override=speaker_mask_override,
                 speaker_uncond_mode=req.speaker_uncond_mode,
             )
+            if reuse_for_rf:
+                plan.encoded_conditions = encoded
+            (
+                duration_text_state,
+                duration_text_mask,
+                duration_speaker_state,
+                _duration_speaker_mask,
+                _duration_caption_state,
+                _duration_caption_mask,
+            ) = encoded
             token_sum = (
                 getattr(self.model.duration_predictor, "token_out_proj", None) is not None
                 and duration_text_state.shape[1] == text_ids.shape[1]
@@ -1808,7 +1838,7 @@ class InferenceRuntime:
             stage_sec = _measure_end(self.codec_device, t0)
             stage_timings.append(("silentcipher_watermark", stage_sec))
             log_fn(f"[runtime] silentcipher_watermark: {stage_sec * 1000.0:.1f} ms")
-        else:
+        elif self.key.watermark:
             msg = (
                 "warning: SilentCipher watermark is unavailable; generated audio was not "
                 "watermarked."
@@ -1882,7 +1912,7 @@ def clear_cached_runtime() -> None:
 def _reference_latent_key(
     req: SamplingRequest, wav_paths: list[str], max_ref_seconds: float
 ) -> tuple:
-    files = tuple(
+    files = req.reference_content_hash or tuple(
         (str(Path(p).resolve()), (st := Path(p).stat()).st_mtime_ns, st.st_size) for p in wav_paths
     )
     return (files, req.ref_normalize_db, bool(req.ref_ensure_max), max_ref_seconds)

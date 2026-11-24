@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from itertools import pairwise
 
 import torch
 
-from .model import TextToLatentRFDiT
+from .model import EncodedConditions, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
 
 
@@ -127,6 +128,19 @@ def scale_speaker_kv_cache(
         v_speaker.mul_(scale)
 
 
+def _trim_context_padding(
+    state: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Keep every visible key across the batch, including keys after interior holes.
+    # Buckets limit the number of distinct KV shapes seen by torch.compile.
+    valid = mask.any(dim=0).cpu().nonzero()
+    length = int(valid[-1, 0]) + 1 if valid.numel() else 1
+    width = 1 << (length - 1).bit_length()
+    if width >= mask.shape[1]:
+        return state, mask
+    return state[:, :width].contiguous(), mask[:, :width].contiguous()
+
+
 @torch.inference_mode()
 def sample_euler_rf_cfg(
     model: TextToLatentRFDiT,
@@ -161,6 +175,8 @@ def sample_euler_rf_cfg(
     latent_mask: torch.Tensor | None = None,
     initial_noise: torch.Tensor | None = None,
     step_callback: Callable[[int, int], None] | None = None,
+    encoded_conditions: EncodedConditions | None = None,
+    compact_context: bool = False,
 ) -> torch.Tensor:
     """
     Euler sampling over RF ODE with text/reference/caption conditioning CFG.
@@ -230,12 +246,26 @@ def sample_euler_rf_cfg(
             f"Unsupported t_schedule_mode={t_schedule_mode!r}. Expected 'linear' or 'sway'."
         )
     t_schedule = (1.0 - u) * init_scale
-    if not bool(torch.all(t_schedule[:-1] > t_schedule[1:]).item()):
+    # Branch on the original schedule values without synchronizing each model step.
+    host_times = t_schedule.tolist()
+    if not all(t > t_next for t, t_next in pairwise(host_times)):
         raise ValueError("t_schedule must be strictly decreasing; adjust num_steps or sway_coeff.")
     use_independent_cfg = cfg_guidance_mode == "independent"
     use_joint_cfg = cfg_guidance_mode == "joint"
     use_alternating_cfg = cfg_guidance_mode == "alternating"
 
+    if encoded_conditions is None:
+        encoded_conditions = model.encode_conditions(
+            text_input_ids=text_input_ids,
+            text_mask=text_mask,
+            ref_latent=ref_latent,
+            ref_mask=ref_mask,
+            caption_input_ids=caption_input_ids,
+            caption_mask=caption_mask,
+            speaker_state_override=speaker_state_override,
+            speaker_mask_override=speaker_mask_override,
+            speaker_uncond_mode=speaker_uncond_mode,
+        )
     (
         text_state_cond,
         text_mask_cond,
@@ -243,17 +273,13 @@ def sample_euler_rf_cfg(
         speaker_mask_cond,
         caption_state_cond,
         caption_mask_cond,
-    ) = model.encode_conditions(
-        text_input_ids=text_input_ids,
-        text_mask=text_mask,
-        ref_latent=ref_latent,
-        ref_mask=ref_mask,
-        caption_input_ids=caption_input_ids,
-        caption_mask=caption_mask,
-        speaker_state_override=speaker_state_override,
-        speaker_mask_override=speaker_mask_override,
-        speaker_uncond_mode=speaker_uncond_mode,
-    )
+    ) = encoded_conditions
+    if compact_context:
+        text_state_cond, text_mask_cond = _trim_context_padding(text_state_cond, text_mask_cond)
+        if caption_state_cond is not None and caption_mask_cond is not None:
+            caption_state_cond, caption_mask_cond = _trim_context_padding(
+                caption_state_cond, caption_mask_cond
+            )
     text_state_uncond = torch.zeros_like(text_state_cond)
     text_mask_uncond = torch.zeros_like(text_mask_cond)
     speaker_state_uncond = None
@@ -482,15 +508,17 @@ def sample_euler_rf_cfg(
                 max_layers=speaker_kv_max_layers,
             )
     speaker_kv_active = speaker_kv_scale is not None
+    if speaker_kv_active and speaker_kv_min_t is not None:
+        speaker_kv_min_t = torch.tensor(speaker_kv_min_t, dtype=t_schedule.dtype).item()
 
-    for i in range(num_steps):
+    for i, (t_value, t_next_value) in enumerate(pairwise(host_times)):
         if step_callback is not None:
             step_callback(i, num_steps)
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
-        tt = torch.full((batch_size,), t, device=device, dtype=dtype)
+        tt = torch.full((batch_size,), t_value, device=device, dtype=dtype)
 
-        use_cfg = bool(enabled_cfg_names) and (cfg_min_t <= t.item() <= cfg_max_t)
+        use_cfg = bool(enabled_cfg_names) and (cfg_min_t <= t_value <= cfg_max_t)
         if use_cfg:
             if use_independent_cfg:
                 x_t_cfg = torch.cat([x_t] * cfg_batch_mult, dim=0).to(dtype)
@@ -582,7 +610,7 @@ def sample_euler_rf_cfg(
             v = temporal_score_rescale(
                 v_pred=v,
                 x_t=x_t,
-                t=t,
+                t=t_value,
                 rescale_k=float(rescale_k),
                 rescale_sigma=float(rescale_sigma),
             )
@@ -590,8 +618,8 @@ def sample_euler_rf_cfg(
         if (
             speaker_kv_active
             and speaker_kv_min_t is not None
-            and (t_next < speaker_kv_min_t)
-            and (t >= speaker_kv_min_t)
+            and (t_next_value < speaker_kv_min_t)
+            and (t_value >= speaker_kv_min_t)
         ):
             inv_scale = 1.0 / float(speaker_kv_scale)
             scale_speaker_kv_cache(

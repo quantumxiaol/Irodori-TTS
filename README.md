@@ -24,7 +24,7 @@ For model weights and audio samples, please refer to the [Irodori-TTS-v4.1-Small
 - **Long Reference Audio**: One or more reference clips can be concatenated up to the checkpoint's 120-second limit
 - **Emoji-based Style Control**: Emoji annotations in input text can influence delivery and non-verbal vocal expressions in supported checkpoints
 - **Automatic Duration Prediction**: v4-Small estimates output length without manual `--seconds`
-- **Automatic Watermarking**: Generated audio is watermarked with [SilentCipher](https://github.com/sony/silentcipher) when available
+- **Optional audio watermarking** with [SilentCipher](https://github.com/sony/silentcipher)
 - **Multi-GPU Training**: Distributed training via `uv run --no-sync torchrun` with gradient accumulation, mixed precision (bf16), and W&B logging
 - **PEFT LoRA Fine-Tuning**: Parameter-efficient adaptation with PEFT/LoRA for released checkpoints
 - **Speaker Inversion**: Learn reusable speaker embedding tokens for a target voice while freezing the base model
@@ -81,9 +81,128 @@ After syncing with a backend extra, use `uv run --no-sync ...` for the commands
 below to avoid re-syncing the environment without the selected PyTorch backend
 extra.
 
+### 在 Apple Silicon 上试听 v4-Large
+
+在项目根目录执行。仓库的锁文件包含多个平台，`--frozen` 会直接用其中的 macOS ARM64 wheel。
+这里的 `cpu` extra 在 Mac 上支持 MPS。v4-Large 的主权重约 13.2 GB。
+
+```bash
+uv sync --frozen --extra cpu
+cp -n .env.example .env
+uv run --no-sync --env-file .env python -m scripts.download_models
+HF_HUB_OFFLINE=1 uv run --no-sync --env-file .env python -m scripts.audition \
+  --ref-wav ../fish-speech/inputs/reference.mp3
+afplay outputs/v4-large/01-walk.wav
+```
+
+`.env` 的 `HF_HOME` 默认是 `./modelsweights`，用于保存主模型、tokenizer、DACVAE 和水印模型缓存。
+试听使用 `IRODORI_MODEL_DEVICE=mps` 跑主模型，DACVAE 在 CPU 上解码。下载完成后可用
+`HF_HUB_OFFLINE=1` 离线试听。省略 `--ref-wav` 可听无参考音频的效果。
+三个 WAV 位于 `outputs/v4-large/`，依次是 S2-Pro 测试用过的散步台词、口语问句和车站播报。
+
+如果需要走清华 PyPI 镜像，可以把上面的 `uv sync` 一步换成以下命令。
+先从锁文件导出固定版本，再按本机平台安装，可以跳过其他后端的解析。
+
+```bash
+uv venv --allow-existing
+uv export --frozen --extra cpu --no-dev --no-emit-project -o /tmp/irodori-locked.txt --quiet
+uv pip install --no-deps -r /tmp/irodori-locked.txt --default-index https://pypi.tuna.tsinghua.edu.cn/simple
+uv pip install --no-deps --no-build-isolation -e .
+```
+
 The `rocm` extra includes `pytorch-triton-rocm` because `triton-rocm` alone does
 not provide `triton.language` for the `transformers` to `torch._dynamo` import
 path. This was validated with AMD GPU inference.
+
+### v4-large 本地 API 服务
+
+完成上面的依赖安装和权重下载后，在项目根目录启动。服务默认监听
+`127.0.0.1:8003`，第一次合成时加载权重，之后的请求共用模型。
+
+```bash
+.venv/bin/irodori-tts-server \
+  --host 127.0.0.1 --port 8003 \
+  --llama-checkpoint-path ./modelsweights/Irodori-TTS-v4-Large \
+  --decoder-checkpoint-path ./modelsweights/Semantic-DACVAE-Japanese-32dim/weights.pth \
+  --storage-root ./storage/irodori_service \
+  --device mps --dtype float16 --max-seq-len 4096
+```
+
+以上参数都是本项目配置的默认值。启动 Inductor 编译模式可直接运行
+`.venv/bin/irodori-tts-server --compile --compile-backend inductor`。首次遇到新的输入形状需要编译。
+`--dtype float16` 使用 FP16 扩散主干，T5Gemma2 文本编码器保留 FP32 以避免溢出，DACVAE 在 CPU 上用 FP32 编解码。
+要复现最初的计算精度，使用 `--dtype float32`。
+
+**OpenAI 兼容客户端**使用 `base_url="http://127.0.0.1:8003/v1"` 和 `model="v4-large"`。
+如果已有按模型分发的网关，将 `v4-large` 路由到此地址后，调用方只需换模型名。
+支持 `GET /v1/models`、`POST /v1/audio/speech` 和 `POST /v1/chat/completions`。
+Speech 的 `instructions` 会传给模型作为语气描述；Chat 的 `stream=true` 按合成段输出 24 kHz 单声道 PCM16 SSE。
+
+```bash
+curl -f http://127.0.0.1:8003/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"v4-large","voice":"default","input":"えっ、もう着いたの？","response_format":"wav"}' \
+  -o sample.wav
+```
+
+**Fish 客户端**继续使用 `/fishspeech` 下的健康检查、单条和批量克隆、文件下载与优雅停服接口。
+复用已注册的 voice ID 时，用 `--voices-dir` 指向原有声音目录（每个 ID 对应一份 WAV/MP3 和同名
+`.lab`）。在本项目 `.env` 配置与客户端一致的 `FISH_TTS_API_KEY` 即可启用 Bearer 或 `api-key` 认证。
+
+```bash
+../fish-speech/.venv/bin/fish-tts-client --server-url http://127.0.0.1:8003 voice-clone \
+  --ref-audio ../fish-speech/inputs/reference.mp3 \
+  --ref-text-file ../fish-speech/inputs/reference_jp.txt \
+  --text '今日はいい天気ですね。' --download-to outputs/api-clone.wav
+
+../fish-speech/.venv/bin/fish-tts-client --server-url http://127.0.0.1:8003 shutdown
+```
+
+克隆请求兼容原有参考转写字段，Irodori 本身使用参考音频。固定 `seed`、参考缓存、
+`iterative_prompt` 和按 UTF-8 字节的 `chunk_length` 对合成生效。每段文本还受 checkpoint 的
+token 上限和 `--max-seq-len` 共同约束。为兼容原调用方，接口接收 Fish 专用的
+`max_new_tokens`、`top_p`、`temperature`、`repetition_penalty`；Irodori 使用 checkpoint 的流匹配采样设置。
+
+#### Mac 上的推理路径与性能
+
+服务逐段分词，用 DACVAE 编码参考音频，再用文本、说话人和语气条件预测时长。
+v4-Large 随后执行 40 步 RF 扩散，每步走 24 层 DiT。最后由 CPU 上的 DACVAE 解码、
+裁掉尾部静音后返回音频。HTTP 服务和本地试听脚本默认关闭 SilentCipher。要在解码后写入水印，
+可在项目根目录的 `.env` 设置 `IRODORI_WATERMARK=1` 后重启服务，或启动时加 `--watermark`。
+`--no-watermark` 可以覆盖环境配置。长句原版热合成用时 18.04 秒，其中 16.08 秒在扩散采样。
+Fish 客户端的 `--use-memory-cache on` 可以跨请求复用相同参考音频的 latent。
+
+默认优化让单条自动时长请求在扩散采样时复用刚算好的条件编码，按请求一次读回采样时间表，
+并在设备上批量判断尾部裁剪位置。可选的 `--compact-context` 进一步缩短各层注意力使用的文本
+和语气 K/V，按批内最后一个有效位置向上取到 2 的幂。测试短句和长句分别有 9 和 25 个文本
+token，注意力只需保留 16 和 32 个位置，空语气保留 1 个屏蔽位置。默认两路各补齐到 256。
+说话人条件及每一步更新的音频 latent 仍完整参与采样。
+
+本机 M4 Pro，MPS 混合 FP16，固定同一参考音频和 seed 42。每组先预热一次，表中为随后三次
+合成耗时的中位数。这组测量开启了 SilentCipher，计时从准备合成输入到 CPU 解码和写入水印。内存列为长句热请求中
+每 50 ms 采样到的最大 Metal 驱动分配量，包含分配器缓存。
+
+| 配置 | 1.92 秒问句 | 8.88 秒散步台词 | 长句 Metal 分配 |
+| --- | ---: | ---: | ---: |
+| 修改前，eager | 6.30 s | 18.04 s | 10.48 GiB |
+| 复用条件编码，eager | 5.76 s | 17.01 s | 10.48 GiB |
+| `--compact-context` | 4.77 s | 14.46 s | 9.21 GiB |
+| `--compact-context --compile --compile-backend inductor` | 3.71 s | 12.41 s | 9.17 GiB |
+
+在相同水印设置下，仅复用编码并减少设备同步时，两句最终的 48 kHz 波形都与修改前逐点一致。开启紧凑 K/V 后，FP16 计算形状改变，
+两句波形与原版的相关系数分别为 0.999998 和 0.999839。可把 `IRODORI_COMPACT_CONTEXT=1`
+写进 `.env` 来启用，或在启动命令末尾加 `--compact-context`。在两个单独的进程中，
+紧凑 K/V 加 Inductor 的首次合成分别耗时 58.23 和 66.10 秒，第二次分别为 8.19 和 16.98 秒。
+不同文本、语气及音频长度可能触发新的编译。
+
+用下面的命令复测。输出目录包含分阶段计时、每轮内存采样峰值和两句可试听的浮点 WAV。
+测试默认配置时去掉 `--compact-context`，每个配置使用单独的输出目录。
+
+```bash
+HF_HUB_OFFLINE=1 uv run --no-sync --env-file .env python -m scripts.benchmark_inference \
+  --ref-wav ../fish-speech/inputs/reference.mp3 \
+  --output-dir outputs/benchmark-compact --compact-context
+```
 
 ## Quick Start
 
@@ -254,7 +373,7 @@ uv run --no-sync python infer.py \
 For tuning guidance and detailed explanations of inference options, see the
 [Parameter Guide](docs/parameters.md).
 
-Generated audio is passed through [SilentCipher](https://github.com/sony/silentcipher) watermarking automatically when the dependency and model files are available.
+Standalone `infer.py` applies [SilentCipher](https://github.com/sony/silentcipher) when the dependency and weights are available. The local HTTP service and `scripts.audition` enable it with `IRODORI_WATERMARK=1`.
 
 ## Training
 

@@ -96,7 +96,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--model-precision",
-        choices=["fp32", "bf16"],
+        choices=["fp32", "fp16", "bf16"],
         default="fp32",
         help="Model precision for weights/compute.",
     )
@@ -107,7 +107,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--codec-precision",
-        choices=["fp32", "bf16"],
+        choices=["fp32", "fp16", "bf16"],
         default="fp32",
         help="Codec precision for weights/compute.",
     )
