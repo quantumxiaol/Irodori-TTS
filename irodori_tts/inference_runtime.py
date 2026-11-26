@@ -30,7 +30,7 @@ from .quantization import (
     parse_quantization_metadata,
     unflatten_quantized_state_dict,
 )
-from .rf import draw_initial_noise, sample_euler_rf_cfg
+from .rf import RFTimeCache, draw_initial_noise, sample_euler_rf_cfg
 from .speaker_inversion import (
     load_speaker_inversion_payload,
     speaker_inversion_batch_tensors,
@@ -200,6 +200,7 @@ class RuntimeKey:
     compile_backend: str = "inductor"
     compact_context: bool = False
     watermark: bool = True
+    cache_time_conditioning: bool = False
 
 
 @dataclass
@@ -350,7 +351,9 @@ def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     width = max(t.shape[1] for t in tensors)
     return torch.cat(
         [
-            torch.cat([t, t.new_zeros((t.shape[0], width - t.shape[1], *t.shape[2:]))], dim=1)
+            t
+            if t.shape[1] == width
+            else torch.cat([t, t.new_zeros((t.shape[0], width - t.shape[1], *t.shape[2:]))], dim=1)
             for t in tensors
         ]
     )
@@ -736,9 +739,17 @@ class InferenceRuntime:
             device=str(self.codec_device), enabled=key.watermark
         )
         self._infer_lock = threading.Lock()
+        self.tokenizer_lock = threading.Lock()
         self._model_dtype = self.model.dtype
         self._lora_adapter_names: dict[str, str] = {}
         self._reference_latents: OrderedDict[tuple, tuple[torch.Tensor, list[str]]] = OrderedDict()
+        self._rf_time_cache = (
+            RFTimeCache()
+            if key.cache_time_conditioning
+            and not key.compile_model
+            and model_cfg.flow_parameterization != "meanflow"
+            else None
+        )
 
     @classmethod
     def from_key(cls, key: RuntimeKey) -> InferenceRuntime:
@@ -773,6 +784,7 @@ class InferenceRuntime:
             model_state,
             assign=model_cfg.use_pretrained_text_encoder or quantized_model,
         )
+        del model_state
         model = _move_inference_module(model, device=model_device, dtype=model_dtype)
         model.eval()
         model = _maybe_compile_inference_model(
@@ -937,6 +949,8 @@ class InferenceRuntime:
             messages.append(msg)
             log_fn(msg)
 
+        # PEFT can replace modules in place. Cached projections belong to the original weights.
+        self._rf_time_cache = None
         self.model = load_lora_adapter(
             self.model,
             resolved_path,
@@ -1197,7 +1211,9 @@ class InferenceRuntime:
         """
         n = int(mask[0].sum())
         frames = [float(x) for x in token_frames[0, :n].detach().float().cpu()]
-        tokens = self.tokenizer.tokenizer.convert_ids_to_tokens([int(x) for x in ids[0, :n]])
+        token_ids = ids[0, :n].tolist()
+        with self.tokenizer_lock:
+            tokens = self.tokenizer.tokenizer.convert_ids_to_tokens(token_ids)
         start = 1 if self.tokenizer.add_bos else 0
         end = n
         while end > start and _is_trailing_punct(tokens[end - 1]):
@@ -1221,8 +1237,6 @@ class InferenceRuntime:
 
         if not requests:
             raise ValueError("synthesize_batch requires at least one request.")
-        # Per-token duration prediction of the (last) request; see _duration_tokens.
-        self.last_duration_tokens = None
         if len(requests) > 1:
             first_key = batch_compatibility_key(requests[0])
             if first_key is None:
@@ -1249,11 +1263,16 @@ class InferenceRuntime:
             ),
             torch.inference_mode(),
         ):
+            # Per-token duration prediction of the last request, including concurrent callers.
+            self.last_duration_tokens = None
             for plan in plans:
                 plan.messages.extend(lora_messages)
                 plan.stage_timings.extend(lora_timings)
-            # Batched RF encodes the joined, right-padded inputs together.
-            reuse_for_rf = len(plans) == 1 and self.model_cfg.flow_parameterization != "meanflow"
+            # Automatic duration already encoded each row. A mixed manual/automatic batch
+            # instead encodes the joined inputs in the sampler.
+            reuse_for_rf = self.model_cfg.flow_parameterization != "meanflow" and all(
+                plan.manual_seconds is None for plan in plans
+            )
             conditions = (
                 self._prepare_request_conditions(plan, log_fn=_log, reuse_for_rf=reuse_for_rf)
                 for plan in plans
@@ -1320,8 +1339,17 @@ class InferenceRuntime:
                     **batch_kwargs,
                 )
             else:
+                encoded = first.encoded_conditions
+                if encoded is not None and len(plans) > 1:
+                    encoded = tuple(
+                        _right_pad_cat(list(rows))
+                        for rows in zip(*(plan.encoded_conditions for plan in plans), strict=True)
+                    )
+                    for plan in plans:
+                        plan.encoded_conditions = None
                 z_patched = sample_euler_rf_cfg(
-                    encoded_conditions=first.encoded_conditions,
+                    time_cache=self._rf_time_cache,
+                    encoded_conditions=encoded,
                     compact_context=self.key.compact_context,
                     model=self.model,
                     text_input_ids=text_ids,
@@ -1374,6 +1402,10 @@ class InferenceRuntime:
         _log("[runtime] done synthesize")
         return results
 
+    @property
+    def default_num_steps(self) -> int:
+        return 4 if self.model_cfg.flow_parameterization == "meanflow" else 40
+
     def _plan_request(
         self,
         req: SamplingRequest,
@@ -1382,7 +1414,7 @@ class InferenceRuntime:
     ) -> _RequestPlan:
         messages: list[str] = []
         is_meanflow = self.model_cfg.flow_parameterization == "meanflow"
-        num_steps = (4 if is_meanflow else 40) if req.num_steps is None else int(req.num_steps)
+        num_steps = self.default_num_steps if req.num_steps is None else int(req.num_steps)
         if num_steps <= 0:
             raise ValueError(f"num_steps must be > 0, got {req.num_steps}")
         log_fn(
@@ -1582,10 +1614,11 @@ class InferenceRuntime:
         duration_scale = plan.duration_scale
         has_caption_text = plan.has_caption_text
         t0 = _measure_start(self.model_device)
-        text_ids, text_mask = self.tokenizer.batch_encode(
-            [normalized_text] * num_candidates,
-            max_length=text_max_len,
-        )
+        with self.tokenizer_lock:
+            text_ids, text_mask = self.tokenizer.batch_encode(
+                [normalized_text] * num_candidates,
+                max_length=text_max_len,
+            )
         stage_sec = _measure_end(self.model_device, t0)
         stage_timings.append(("tokenize_text", stage_sec))
         log_fn(f"[runtime] tokenize_text: {stage_sec * 1000.0:.1f} ms")
@@ -1859,6 +1892,7 @@ class InferenceRuntime:
         )
 
     def unload(self) -> None:
+        self._rf_time_cache = None
         del self.model
         del self.tokenizer
         del self.codec

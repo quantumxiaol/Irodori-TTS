@@ -133,6 +133,11 @@ path. This was validated with AMD GPU inference.
 `--dtype float16` 使用 FP16 扩散主干，T5Gemma2 文本编码器保留 FP32 以避免溢出，DACVAE 在 CPU 上用 FP32 编解码。
 要复现最初的计算精度，使用 `--dtype float32`。
 
+macOS 服务启动时默认启用 `MallocSpaceEfficient=1`，减少 CPU 上的 DACVAE 处理不同长度语音后留下的空闲堆内存。
+在本机 M4 Pro 上，两组各运行 24 次合成，均在后段清理一次 MPS 缓存。启用后进程物理占用峰值从 14.68 GiB 降至 13.15 GiB，最后一次采样从
+13.15 GiB 降至 11.36 GiB。可在项目 `.env` 中设置 `MallocSpaceEfficient=0` 并重启服务进行对照，终端环境变量优先。
+[Apple libmalloc 中的开关定义](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/malloc.c#L1613-L1635)
+
 **OpenAI 兼容客户端**使用 `base_url="http://127.0.0.1:8003/v1"` 和 `model="v4-large"`。
 如果已有按模型分发的网关，将 `v4-large` 路由到此地址后，调用方只需换模型名。
 支持 `GET /v1/models`、`POST /v1/audio/speech` 和 `POST /v1/chat/completions`。
@@ -172,7 +177,8 @@ v4-Large 随后执行 40 步 RF 扩散，每步走 24 层 DiT。最后由 CPU �
 `--no-watermark` 可以覆盖环境配置。长句原版热合成用时 18.04 秒，其中 16.08 秒在扩散采样。
 Fish 客户端的 `--use-memory-cache on` 可以跨请求复用相同参考音频的 latent。
 
-默认优化让单条自动时长请求在扩散采样时复用刚算好的条件编码，按请求一次读回采样时间表，
+自动时长请求在 RF 扩散采样时复用刚算好的条件编码。合批时各条的编码按掩码补齐后一起采样。
+采样器按请求一次读回采样时间表，
 并在设备上批量判断尾部裁剪位置。可选的 `--compact-context` 进一步缩短各层注意力使用的文本
 和语气 K/V，按批内最后一个有效位置向上取到 2 的幂。测试短句和长句分别有 9 和 25 个文本
 token，注意力只需保留 16 和 32 个位置，空语气保留 1 个屏蔽位置。默认两路各补齐到 256。
@@ -203,6 +209,56 @@ HF_HUB_OFFLINE=1 uv run --no-sync --env-file .env python -m scripts.benchmark_in
   --ref-wav ../fish-speech/inputs/reference.mp3 \
   --output-dir outputs/benchmark-compact --compact-context
 ```
+
+#### 重复合成与批量台词
+
+在默认的 40 步下加速角色台词，可在原启动命令末尾加 `--cache-time-conditioning`，或在
+`.env` 设置 `IRODORI_CACHE_TIME_CONDITIONING=1`。同一 RF 时间点、精度和有效批量大小下，
+每层 AdaLN 的偏移、缩放和门值与台词、音色无关。首次计算后复用这些张量，既有的文本、语气和
+说话人 K/V 缓存继续生效。时间条件缓存默认关闭，每个运行时最多保存 64 MiB 的张量。
+超过预算的采样日程、MeanFlow、编译模式以及加载动态 LoRA 后的请求走原有计算路径。
+
+批量脚本可以设置 `IRODORI_MAX_BATCH_SIZE=2`，或在启动时加 `--max-batch-size 2`。
+服务在最早一条请求到达后最多等 `IRODORI_BATCH_WAIT_MS` 毫秒，默认 20 ms。
+兼容的并发请求、非流式长文本的分段、Fish 批量文件中的多行都能共享一次 RF 采样。
+批量文件保留原始行号，每行从传入的 seed 开始，各分段依次加一。SSE 每次只提交当前段。
+合批失败时各条分别重试。默认批量为 1，交互调用直接开始合成。调度方式参考
+[上游 Server 的合批实现](https://github.com/Aratako/Irodori-TTS-Server/pull/16)。
+
+OpenAI Speech 和 Chat 都接受可选请求字段 `"irodori": {"num_steps": 32}`。原 Fish 两个克隆接口
+也接受可选表单字段 `num_steps`。保留旧客户端时，可在服务端设置
+`IRODORI_DEFAULT_NUM_STEPS` 或 `--num-steps`。优先级依次为请求、服务配置、模型默认值
+（RF 40 步，MeanFlow 4 步）。DACVAE 设备和精度可以用 `--codec-device` 和
+`--codec-precision` 独立设置，服务默认使用 CPU 和 FP32。
+
+下表在 48 GB 的 M4 Pro 上使用同一份 v4-Large、麦昆 rank1 参考、seed 42 和紧凑 K/V。
+两句成品分别长 4.16 秒、3.72 秒。每种配置预热一轮，随后在同一进程中交错测量三轮，列出
+每轮完成两句的耗时中位数。计时从运行时收到请求到 CPU 解码结束，关闭水印，排除模型加载、
+HTTP 和写文件耗时。
+
+| 配置 | 两句总用时 | 比逐句 40 步少用时 |
+| --- | ---: | ---: |
+| 逐句 40 步 | 16.95 s | 基准 |
+| 逐句 40 步，复用时间条件 | 14.99 s | 11.6% |
+| 两句合批，40 步 | 15.70 s | 7.4% |
+| 逐句 32 步 | 14.08 s | 16.9% |
+| 逐句 24 步 | 11.54 s | 31.9% |
+
+逐句 40 步基准中，两句的 RF 采样合计中位数为 13.78 秒，CPU DACVAE 解码为 2.45 秒。
+两句的 40 步时间条件缓存共用了 45 MiB 张量，浮点波形与关闭缓存时逐采样点相等。
+用原 Fish 客户端核对了单句、带空行的批量文件、下载和停服。帝王的 `tdl004`、`tdl007`
+和麦昆的 `msw003`、`msw020` 在 40 步单句缓存模式下转为 PCM16 后，均与先前保存的角色音频逐点一致。
+合批改变了 FP16 矩阵形状，这两句和逐句基准的波形相关系数分别为 0.999982 和 0.999996。
+减少步数会改变生成结果，可用相同参考和 seed 试听。整个 20 轮配置测量（共 40 句）中，
+进程物理占用峰值为 12.06 GiB，结束时为 11.17 GiB，采样到的 Metal 驱动分配峰值为 9.38 GiB。
+这些数值对应本次台词长度和 macOS 统一内存。
+
+用 `scripts.benchmark_inference` 复测时，可重复传 `--text` 指定台词，使用
+`--num-steps`、`--cache-time-conditioning`、`--batch-size` 和 `--no-watermark` 切换配置。
+每个输出目录包含 WAV、各阶段计时和浮点波形 SHA-256。同批各条记录共享一次 `elapsed_s`。
+Linux 可指定 `--device cuda --checkpoint <本地-Small-目录> --codec-device cpu`。
+记录中的 `rss_after_gib` 是进程的请求后常驻内存，`cuda_peak_allocated_gib` 和
+`cuda_peak_reserved_gib` 分别是该次合成期间的 CUDA 张量分配峰值和分配器保留峰值。
 
 ## Quick Start
 

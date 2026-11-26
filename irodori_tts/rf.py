@@ -1,13 +1,40 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Callable
 from itertools import pairwise
 
 import torch
 
-from .model import EncodedConditions, TextToLatentRFDiT
+from .model import BlockModulation, EncodedConditions, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
+
+
+class RFTimeCache:
+    """Time-only AdaLN projections for one immutable RF model, in inference mode."""
+
+    def __init__(self, max_bytes: int = 64 * 1024**2):
+        self.max_bytes = max_bytes
+        self.size_bytes = 0
+        self.entries: OrderedDict[tuple, tuple[list[BlockModulation], int]] = OrderedDict()
+
+    def get(self, model: TextToLatentRFDiT, value: float, t: torch.Tensor):
+        # CFG changes the effective batch size. Preserve the original GEMM shape and dtype.
+        key = (model, value, t.shape[0], t.dtype, t.device)
+        entry = self.entries.get(key)
+        if entry is not None:
+            self.entries.move_to_end(key)
+            return entry[0]
+        mods = model.rf_time_modulations(t)
+        size = sum(v.numel() * v.element_size() for block in mods for layer in block for v in layer)
+        if size <= self.max_bytes:
+            while self.size_bytes + size > self.max_bytes:
+                _, (_, evicted) = self.entries.popitem(last=False)
+                self.size_bytes -= evicted
+            self.entries[key] = mods, size
+            self.size_bytes += size
+        return mods
 
 
 def _make_rng(seed: int, device: torch.device) -> tuple[torch.Generator, torch.device]:
@@ -177,6 +204,7 @@ def sample_euler_rf_cfg(
     step_callback: Callable[[int, int], None] | None = None,
     encoded_conditions: EncodedConditions | None = None,
     compact_context: bool = False,
+    time_cache: RFTimeCache | None = None,
 ) -> torch.Tensor:
     """
     Euler sampling over RF ODE with text/reference/caption conditioning CFG.
@@ -511,6 +539,19 @@ def sample_euler_rf_cfg(
     if speaker_kv_active and speaker_kv_min_t is not None:
         speaker_kv_min_t = torch.tensor(speaker_kv_min_t, dtype=t_schedule.dtype).item()
 
+    if time_cache is not None:
+        # A cyclic schedule larger than the LRU would evict every entry before its next hit.
+        # Keep an existing smaller schedule warm when processing a larger batch.
+        rows = batch_size * sum(
+            cfg_batch_mult
+            if use_independent_cfg and enabled_cfg_names and cfg_min_t <= value <= cfg_max_t
+            else 1
+            for value in host_times[:-1]
+        )
+        schedule_bytes = rows * len(model.blocks) * 6 * model.cfg.model_dim * x_t.element_size()
+        if model.training or schedule_bytes > time_cache.max_bytes:
+            time_cache = None
+
     for i, (t_value, t_next_value) in enumerate(pairwise(host_times)):
         if step_callback is not None:
             step_callback(i, num_steps)
@@ -519,13 +560,16 @@ def sample_euler_rf_cfg(
         tt = torch.full((batch_size,), t_value, device=device, dtype=dtype)
 
         use_cfg = bool(enabled_cfg_names) and (cfg_min_t <= t_value <= cfg_max_t)
+        effective_t = tt.repeat(cfg_batch_mult) if use_cfg and use_independent_cfg else tt
+        time_kwargs = {}
+        if time_cache is not None:
+            time_kwargs["time_modulations"] = time_cache.get(model, t_value, effective_t)
         if use_cfg:
             if use_independent_cfg:
                 x_t_cfg = torch.cat([x_t] * cfg_batch_mult, dim=0).to(dtype)
-                tt_cfg = tt.repeat(cfg_batch_mult)
                 v_out = model.forward_with_encoded_conditions(
                     x_t=x_t_cfg,
-                    t=tt_cfg,
+                    t=effective_t,
                     text_state=independent_text_state,
                     text_mask=independent_text_mask,
                     speaker_state=independent_speaker_state,
@@ -534,6 +578,7 @@ def sample_euler_rf_cfg(
                     caption_mask=independent_caption_mask,
                     latent_mask=latent_mask_cfg,
                     context_kv_cache=context_kv_cfg,
+                    **time_kwargs,
                 )
                 chunks = v_out.chunk(cfg_batch_mult, dim=0)
                 v = chunks[0]
@@ -551,6 +596,7 @@ def sample_euler_rf_cfg(
                     caption_mask=caption_mask_cond,
                     latent_mask=latent_mask,
                     context_kv_cache=context_kv_cond,
+                    **time_kwargs,
                 )
                 if use_joint_cfg:
                     if len(enabled_cfg_names) > 1:
@@ -572,6 +618,7 @@ def sample_euler_rf_cfg(
                         caption_mask=joint_uncond_bundle[5],
                         latent_mask=latent_mask,
                         context_kv_cache=context_kv_joint_uncond,
+                        **time_kwargs,
                     )
                     v = v_cond + joint_scale * (v_cond - v_uncond_joint)
                 elif use_alternating_cfg:
@@ -588,6 +635,7 @@ def sample_euler_rf_cfg(
                         caption_mask=alt_bundle[5],
                         latent_mask=latent_mask,
                         context_kv_cache=context_kv_alternating.get(alt_name),
+                        **time_kwargs,
                     )
                     v = v_cond + cfg_scales[alt_name] * (v_cond - v_uncond_alt)
                 else:
@@ -604,6 +652,7 @@ def sample_euler_rf_cfg(
                 caption_mask=caption_mask_cond,
                 latent_mask=latent_mask,
                 context_kv_cache=context_kv_cond,
+                **time_kwargs,
             )
 
         if rescale_k is not None and rescale_sigma is not None:

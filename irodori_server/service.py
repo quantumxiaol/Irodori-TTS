@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import ipaddress
 import logging
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -145,6 +148,12 @@ class HealthResponse(BaseModel):
     compile_backend: str | None
     compact_context: bool
     watermark_requested: bool
+    cache_time_conditioning_requested: bool
+    codec_device: str
+    codec_precision: str
+    default_num_steps: int | None
+    max_batch_size: int
+    batch_wait_ms: float
     max_seq_len: int | None
     llama_checkpoint_path: str
     decoder_checkpoint_path: str
@@ -187,7 +196,14 @@ class FileStore:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    async def save_upload(self, upload: UploadFile, request_id: str, fallback_prefix: str) -> Path:
+    async def save_upload(
+        self,
+        upload: UploadFile,
+        request_id: str,
+        fallback_prefix: str,
+        *,
+        on_chunk: Callable[[bytes], None] | None = None,
+    ) -> Path:
         suffix = Path(upload.filename or "").suffix.lower() or ".bin"
         filename = (
             f"{_safe_stem(upload.filename or fallback_prefix, fallback_prefix)}_"
@@ -200,8 +216,22 @@ class FileStore:
                 if not chunk:
                     break
                 handle.write(chunk)
+                if on_chunk is not None:
+                    on_chunk(chunk)
         await upload.close()
         return target.resolve()
+
+    async def save_reference(
+        self, upload: UploadFile, request_id: str, cache: str
+    ) -> tuple[Path, str | None]:
+        digest = hashlib.sha256() if cache == "on" else None
+        path = await self.save_upload(
+            upload,
+            request_id,
+            "prompt_audio",
+            on_chunk=digest.update if digest is not None else None,
+        )
+        return path, digest.hexdigest() if digest is not None else None
 
     def save_text(self, text: str, request_id: str, filename: str) -> Path:
         target = self.request_upload_dir(request_id) / filename
@@ -396,7 +426,15 @@ def create_app(
         shutdown_callback=shutdown_callback,
     )
 
-    app = FastAPI(title="Irodori TTS")
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if model_manager is None:
+                await run_in_threadpool(manager.close)
+
+    app = FastAPI(title="Irodori TTS", lifespan=lifespan)
     app.add_middleware(FishSpeechAPIKeyMiddleware, api_key=settings.openai_api_key)
     app.state.settings = settings
     app.state.model_manager = manager
@@ -420,6 +458,8 @@ def create_app(
         mps = manager.device == "mps" and torch.backends.mps.is_available()
         driver = torch.mps.driver_allocated_memory() if mps else None
         recommended = torch.mps.recommended_max_memory() if mps else None
+        cuda = torch.device(manager.device).type == "cuda" and torch.cuda.is_available()
+        cuda_free, cuda_total = torch.cuda.mem_get_info(manager.device) if cuda else (None, None)
         return HealthResponse(
             status="ok",
             storage_root=str(store.root),
@@ -429,6 +469,12 @@ def create_app(
             compile=settings.compile,
             compact_context=settings.compact_context,
             watermark_requested=settings.watermark,
+            cache_time_conditioning_requested=settings.cache_time_conditioning,
+            codec_device=settings.codec_device,
+            codec_precision=settings.codec_precision,
+            default_num_steps=settings.default_num_steps,
+            max_batch_size=settings.max_batch_size,
+            batch_wait_ms=settings.batch_wait_ms,
             compile_backend=settings.compile_backend if settings.compile else None,
             max_seq_len=settings.max_seq_len,
             llama_checkpoint_path=str(settings.llama_checkpoint_path),
@@ -441,12 +487,16 @@ def create_app(
             mps_driver_gib=driver / gib if mps else None,
             mps_recommended_gib=recommended / gib if mps else None,
             mps_driver_percent=100 * driver / recommended if recommended else None,
-            cuda_allocated_gib=None,
-            cuda_reserved_gib=None,
-            cuda_peak_allocated_gib=None,
-            cuda_peak_reserved_gib=None,
-            cuda_free_gib=None,
-            cuda_total_gib=None,
+            cuda_allocated_gib=torch.cuda.memory_allocated(manager.device) / gib if cuda else None,
+            cuda_reserved_gib=torch.cuda.memory_reserved(manager.device) / gib if cuda else None,
+            cuda_peak_allocated_gib=torch.cuda.max_memory_allocated(manager.device) / gib
+            if cuda
+            else None,
+            cuda_peak_reserved_gib=torch.cuda.max_memory_reserved(manager.device) / gib
+            if cuda
+            else None,
+            cuda_free_gib=cuda_free / gib if cuda else None,
+            cuda_total_gib=cuda_total / gib if cuda else None,
         )
 
     @app.post(
@@ -504,6 +554,7 @@ def create_app(
         temperature: Annotated[float, Form()] = 0.8,
         seed: Annotated[int | None, Form()] = None,
         use_memory_cache: Annotated[Literal["on", "off"], Form()] = "off",
+        num_steps: Annotated[int | None, Form(ge=1)] = None,
     ) -> VoiceCloneResponse:
         audio_format = _validate_audio_format(format)
         request_id = uuid.uuid4().hex
@@ -513,18 +564,20 @@ def create_app(
         _, reference_text_path = await _resolve_required_text(
             store, request_id, ref_text, ref_text_file, "reference_text.txt"
         )
-        prompt_audio_path = await store.save_upload(
-            ref_audio, request_id, fallback_prefix="prompt_audio"
+        prompt_audio_path, reference_hash = await store.save_reference(
+            ref_audio, request_id, use_memory_cache
         )
         output_path = store.build_output_path(request_id, output_name, "voice_clone", audio_format)
 
         tts_request = Generation(
             text=synthesis_text,
             reference=prompt_audio_path,
+            reference_content_hash=reference_hash,
             seed=seed,
             chunk_length=chunk_length,
             iterative_prompt=iterative_prompt,
             use_memory_cache=use_memory_cache,
+            num_steps=num_steps,
         )
 
         try:
@@ -564,6 +617,7 @@ def create_app(
         temperature: Annotated[float, Form()] = 0.8,
         seed: Annotated[int | None, Form()] = None,
         use_memory_cache: Annotated[Literal["on", "off"], Form()] = "on",
+        num_steps: Annotated[int | None, Form(ge=1)] = None,
     ) -> VoiceCloneBatchResponse:
         audio_format = _validate_audio_format(format)
         request_id = uuid.uuid4().hex
@@ -573,8 +627,8 @@ def create_app(
         _, reference_text_path = await _resolve_required_text(
             store, request_id, ref_text, ref_text_file, "reference_text.txt"
         )
-        prompt_audio_path = await store.save_upload(
-            ref_audio, request_id, fallback_prefix="prompt_audio"
+        prompt_audio_path, reference_hash = await store.save_reference(
+            ref_audio, request_id, use_memory_cache
         )
         output_base = _safe_stem(
             output_prefix or synthesis_text_path.name,
@@ -583,32 +637,42 @@ def create_app(
 
         audio_paths: list[Path] = []
         sample_rate = 0
-        for line_no, synthesis_text in lines:
-            output_path = store.build_output_path(
-                request_id,
-                f"{output_base}_{line_no}",
-                "voice_clone",
-                audio_format,
-            )
-            tts_request = Generation(
-                text=synthesis_text,
+
+        def line_request(line_text):
+            return Generation(
+                text=line_text,
                 reference=prompt_audio_path,
+                reference_content_hash=reference_hash,
                 seed=seed,
                 chunk_length=chunk_length,
                 iterative_prompt=iterative_prompt,
                 use_memory_cache=use_memory_cache,
+                num_steps=num_steps,
             )
-            try:
-                sample_rate, audio = await run_in_threadpool(manager.infer, tts_request)
-                _write_audio(output_path, audio, sample_rate, audio_format)
-            except (ValueError, RuntimeError, FileNotFoundError) as exc:
-                logger.exception(
-                    "voice_clone_batch request_id=%s line_no=%s failed",
-                    request_id,
-                    line_no,
+
+        for offset in range(0, len(lines), settings.max_batch_size):
+            window = lines[offset : offset + settings.max_batch_size]
+            results = await asyncio.gather(
+                *(run_in_threadpool(manager.infer, line_request(text)) for _, text in window),
+                return_exceptions=True,
+            )
+            for (line_no, _), result in zip(window, results, strict=True):
+                output_path = store.build_output_path(
+                    request_id, f"{output_base}_{line_no}", "voice_clone", audio_format
                 )
-                raise HTTPException(status_code=422, detail=f"Line {line_no}: {exc}") from exc
-            audio_paths.append(output_path)
+                try:
+                    if isinstance(result, BaseException):
+                        raise result
+                    sample_rate, audio = result
+                    await run_in_threadpool(
+                        _write_audio, output_path, audio, sample_rate, audio_format
+                    )
+                except (ValueError, RuntimeError, FileNotFoundError) as exc:
+                    logger.exception(
+                        "voice_clone_batch request_id=%s line_no=%s failed", request_id, line_no
+                    )
+                    raise HTTPException(status_code=422, detail=f"Line {line_no}: {exc}") from exc
+                audio_paths.append(output_path)
 
         return VoiceCloneBatchResponse(
             status="success",

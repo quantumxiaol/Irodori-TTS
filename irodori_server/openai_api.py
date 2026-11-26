@@ -115,6 +115,10 @@ class VoiceID(StrictModel):
     id: StrictStr
 
 
+class IrodoriOptions(StrictModel):
+    num_steps: Annotated[int, Field(ge=1, strict=True)] | None = None
+
+
 class FishOptions(StrictModel):
     """Optional local generation settings, sent via SDK extra_body."""
 
@@ -138,6 +142,7 @@ class SpeechRequest(StrictModel):
     instructions: StrictStr | None = None
     stream_format: Literal["audio", "sse"] = "audio"
     fish_speech: FishOptions = Field(default_factory=FishOptions)
+    irodori: IrodoriOptions = Field(default_factory=IrodoriOptions)
 
 
 class ChatMessage(StrictModel):
@@ -158,6 +163,7 @@ class ChatRequest(StrictModel):
     stream: bool = False
     modalities: list[Literal["text", "audio"]] | None = None
     fish_speech: FishOptions = Field(default_factory=FishOptions)
+    irodori: IrodoriOptions = Field(default_factory=IrodoriOptions)
 
 
 def _check_audio(raw: bytes, param: str) -> bytes:
@@ -352,6 +358,7 @@ def chat_stream(manager, controller, tts_request, model):
         )
     output = queue.Queue(maxsize=4)
     stop = threading.Event()
+    tts_request.cancel_event = stop
     stream_id, audio_id = f"chatcmpl-{uuid.uuid4().hex}", f"audio_{uuid.uuid4().hex}"
     created = int(time.time())
 
@@ -359,9 +366,10 @@ def chat_stream(manager, controller, tts_request, model):
         while not stop.is_set():
             try:
                 output.put(item, timeout=0.1)
-                return
+                return True
             except queue.Full:
                 pass
+        return False
 
     def producer():
         try:
@@ -370,9 +378,14 @@ def chat_stream(manager, controller, tts_request, model):
                     break
                 pcm = encode_audio(audio, sample_rate, "pcm")
                 for offset in range(0, len(pcm), 24000):
-                    emit(("audio", pcm[offset : offset + 24000]))
+                    if not emit(("audio", pcm[offset : offset + 24000])):
+                        return
+                if stop.is_set():
+                    return
             emit(("done", "stop"))
         except Exception as exc:
+            if stop.is_set():
+                return
             logger.error("Chat audio stream failed: id=%s error=%s", stream_id, exc)
             error = (
                 APIError(str(exc), "messages")
@@ -465,7 +478,7 @@ def create_router(manager, settings, controller):
                 code="model_not_found",
             )
 
-    def make_request(text, voice, options, *, inline=False, caption=None):
+    def make_request(text, voice, options, irodori, *, inline=False, caption=None):
         if not text.strip():
             raise APIError("Speech input cannot be blank.", "messages" if inline else "input")
         return Generation(
@@ -476,6 +489,7 @@ def create_router(manager, settings, controller):
             chunk_length=options.chunk_length,
             iterative_prompt=options.iterative_prompt,
             use_memory_cache=options.use_memory_cache,
+            num_steps=irodori.num_steps,
         )
 
     @router.get("/models")
@@ -493,7 +507,9 @@ def create_router(manager, settings, controller):
             )
         check_encoding(body.response_format, body.speed)
         voice = body.voice.id if isinstance(body.voice, VoiceID) else body.voice
-        tts_request = make_request(body.input, voice, body.fish_speech, caption=body.instructions)
+        tts_request = make_request(
+            body.input, voice, body.fish_speech, body.irodori, caption=body.instructions
+        )
         with active_request(controller):
             sample_rate, audio = manager.infer(tts_request)
             encoded = encode_audio(audio, sample_rate, body.response_format, body.speed)
@@ -540,7 +556,9 @@ def create_router(manager, settings, controller):
                 "audio.format",
             )
         check_encoding(audio_format)
-        tts_request = make_request(text, body.audio.voice, body.fish_speech, inline=True)
+        tts_request = make_request(
+            text, body.audio.voice, body.fish_speech, body.irodori, inline=True
+        )
         if body.stream:
             return chat_stream(manager, controller, tts_request, model_id)
         with active_request(controller):

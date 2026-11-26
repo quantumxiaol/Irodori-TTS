@@ -26,6 +26,8 @@ EncodedConditions = tuple[
     torch.Tensor | None,
     torch.Tensor | None,
 ]
+AdaLNModulation = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+BlockModulation = tuple[AdaLNModulation, AdaLNModulation]
 
 DURATION_SPEAKER_FUSIONS = {
     "concat",
@@ -111,19 +113,26 @@ class LowRankAdaLN(nn.Module):
         if self.gate_up.bias is not None:
             nn.init.zeros_(self.gate_up.bias)
 
-    def forward(
-        self, x: torch.Tensor, cond_embed: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def modulation(self, cond_embed: torch.Tensor) -> AdaLNModulation:
         shift, scale, gate = cond_embed.chunk(3, dim=-1)
         shift = self.shift_up(self.shift_down(F.silu(shift))) + shift
         scale = self.scale_up(self.scale_down(F.silu(scale))) + scale
         gate = self.gate_up(self.gate_down(F.silu(gate))) + gate
+        return shift, scale, torch.tanh(gate)
 
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_embed: torch.Tensor | None,
+        modulation: AdaLNModulation | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if modulation is None:
+            modulation = self.modulation(cond_embed)
+        shift, scale, gate = modulation
         x_dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + self.eps)
         x = x * (1.0 + scale) + shift
-        gate = torch.tanh(gate)
         return x.to(x_dtype), gate
 
 
@@ -961,7 +970,7 @@ class DiffusionBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cond_embed: torch.Tensor,
+        cond_embed: torch.Tensor | None,
         text_state: torch.Tensor,
         text_mask: torch.Tensor,
         speaker_state: torch.Tensor | None,
@@ -972,8 +981,10 @@ class DiffusionBlock(nn.Module):
         self_mask: torch.Tensor | None = None,
         context_kv: tuple[torch.Tensor, ...] | None = None,
         context_plan: ContextAttentionPlan | None = None,
+        modulation: BlockModulation | None = None,
     ) -> torch.Tensor:
-        h, attention_gate = self.attention_adaln(x, cond_embed)
+        attn_mod, mlp_mod = (None, None) if modulation is None else modulation
+        h, attention_gate = self.attention_adaln(x, cond_embed, attn_mod)
         x = x + self.dropout(
             attention_gate
             * self.attention(
@@ -991,7 +1002,7 @@ class DiffusionBlock(nn.Module):
             )
         )
 
-        h, mlp_gate = self.mlp_adaln(x, cond_embed)
+        h, mlp_gate = self.mlp_adaln(x, cond_embed, mlp_mod)
         x = x + self.dropout(mlp_gate * self.mlp(h))
         return x
 
@@ -1880,6 +1891,33 @@ class TextToLatentRFDiT(nn.Module):
             caption_state = self.caption_norm(caption_state)
         return text_state, text_mask, ref_state, ref_mask, caption_state, caption_mask
 
+    def _timestep_condition(
+        self, t: torch.Tensor, dtype: torch.dtype, delta_t: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        t_embed = get_timestep_embedding(t, self.cfg.timestep_embed_dim).to(dtype=dtype)
+        cond_embed = self.cond_module(t_embed)
+        if self.delta_cond_module is not None:
+            if delta_t is None:
+                raise ValueError("delta_t is required for a MeanFlow forward pass.")
+            if delta_t.shape != t.shape:
+                raise ValueError(
+                    f"delta_t must match t shape {tuple(t.shape)}, got {tuple(delta_t.shape)}"
+                )
+            delta_embed = get_timestep_embedding(delta_t, self.cfg.timestep_embed_dim).to(
+                dtype=dtype
+            )
+            cond_embed = cond_embed + self.delta_cond_module(delta_embed)
+        elif delta_t is not None:
+            raise ValueError("delta_t was provided to an RF velocity model.")
+        return cond_embed[:, None, :]
+
+    def rf_time_modulations(self, t: torch.Tensor) -> list[BlockModulation]:
+        cond = self._timestep_condition(t, self.dtype)
+        return [
+            (block.attention_adaln.modulation(cond), block.mlp_adaln.modulation(cond))
+            for block in self.blocks
+        ]
+
     def forward_with_encoded_conditions(
         self,
         x_t: torch.Tensor,
@@ -1893,23 +1931,11 @@ class TextToLatentRFDiT(nn.Module):
         latent_mask: torch.Tensor | None = None,
         context_kv_cache: list[tuple[torch.Tensor, ...]] | None = None,
         delta_t: torch.Tensor | None = None,
+        time_modulations: list[BlockModulation] | None = None,
     ) -> torch.Tensor:
-        t_embed = get_timestep_embedding(t, self.cfg.timestep_embed_dim).to(dtype=x_t.dtype)
-        cond_embed = self.cond_module(t_embed)
-        if self.delta_cond_module is not None:
-            if delta_t is None:
-                raise ValueError("delta_t is required for a MeanFlow forward pass.")
-            if delta_t.shape != t.shape:
-                raise ValueError(
-                    f"delta_t must match t shape {tuple(t.shape)}, got {tuple(delta_t.shape)}"
-                )
-            delta_embed = get_timestep_embedding(delta_t, self.cfg.timestep_embed_dim).to(
-                dtype=x_t.dtype
-            )
-            cond_embed = cond_embed + self.delta_cond_module(delta_embed)
-        elif delta_t is not None:
-            raise ValueError("delta_t was provided to an RF velocity model.")
-        cond_embed = cond_embed[:, None, :]
+        cond_embed = (
+            self._timestep_condition(t, x_t.dtype, delta_t) if time_modulations is None else None
+        )
 
         x = self.in_proj(x_t)
         freqs = self._rope_freqs(x.shape[1], x.device)
@@ -1978,6 +2004,7 @@ class TextToLatentRFDiT(nn.Module):
                     self_mask=latent_mask,
                     context_kv=context_kv,
                     context_plan=context_plan,
+                    modulation=time_modulations[i] if time_modulations is not None else None,
                 )
 
         x = self.out_norm(x)
