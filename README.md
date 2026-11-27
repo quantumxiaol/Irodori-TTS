@@ -61,6 +61,9 @@ extras below:
 # NVIDIA CUDA 12.8 on Linux/Windows
 uv sync --extra cu128
 
+# NVIDIA CUDA 12.6 on Linux/Windows
+uv sync --extra cu126
+
 # AMD ROCm on Linux/WSL
 uv sync --extra rocm
 
@@ -71,8 +74,8 @@ uv sync --extra xpu
 uv sync --extra cpu
 ```
 
-The PyTorch backend extras are mutually exclusive. The `cu128` extra uses the
-PyTorch CUDA 12.8 index, the `rocm` extra uses the PyTorch ROCm index on
+The PyTorch backend extras are mutually exclusive. The `cu126` and `cu128` extras use
+the matching PyTorch CUDA indexes, the `rocm` extra uses the PyTorch ROCm index on
 Linux, and the `xpu` extra uses the PyTorch XPU index on Linux/Windows.
 The `cpu` extra uses the CPU PyTorch index on Linux/Windows and falls
 back to the standard PyPI PyTorch wheels on macOS.
@@ -167,6 +170,71 @@ curl -f http://127.0.0.1:8003/v1/audio/speech \
 `iterative_prompt` 和按 UTF-8 字节的 `chunk_length` 对合成生效。每段文本还受 checkpoint 的
 token 上限和 `--max-seq-len` 共同约束。为兼容原调用方，接口接收 Fish 专用的
 `max_new_tokens`、`top_p`、`temperature`、`repetition_penalty`；Irodori 使用 checkpoint 的流匹配采样设置。
+
+#### Ubuntu 双卡部署（Quadro GV100）
+
+示例使用第二张 32 GiB GV100，端口 8003。以下命令在 Irodori 仓库根目录、专用终端中执行。
+`cu126` 将 PyTorch 和 TorchAudio 2.10.0 的 CUDA 12.6 wheel 安装到本项目的 `.venv`。
+Linux x86_64 / Python 3.12 的 wheel 要求 glibc 2.28 或以上，可用 `getconf GNU_LIBC_VERSION`
+查看 Ubuntu 的版本。PyTorch 的这个构建包含 Volta 的 `sm_70`。[官方 wheel 索引](https://download.pytorch.org/whl/cu126/torch/)
+Linux 驱动 525.105.17 高于 NVIDIA 列出的 CUDA 12.x 次版本兼容下限 525.60.13。
+旧驱动的 PTX JIT 有限制，首轮使用 eager FP16。Triton 3.6 官方支持的 NVIDIA 架构从算力 8.0 起。
+[PyTorch 2.10 构建脚本](https://github.com/pytorch/pytorch/blob/v2.10.0/.ci/manywheel/build_cuda.sh#L96-L115) ·
+[NVIDIA 驱动版本表](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-toolkit-release-notes/index.html#cuda-driver) ·
+[CUDA 次版本兼容限制](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html) ·
+[Triton 3.6 支持范围](https://github.com/triton-lang/triton/blob/v3.6.0/README.md#compatibility)
+
+```bash
+uv sync --locked --extra cu126 --python 3.12
+export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 1 --query-gpu=uuid --format=csv,noheader)"
+
+# 检查这一张卡上的 FP16 矩阵乘和服务实际使用的带掩码注意力。
+.venv/bin/python - <<'PY'
+import torch
+from irodori_tts.attention import masked_sdpa
+
+print("torch", torch.__version__, "CUDA", torch.version.cuda, flush=True)
+assert torch.cuda.is_available(), "PyTorch could not initialize CUDA"
+cc, archs = torch.cuda.get_device_capability(0), torch.cuda.get_arch_list()
+print(torch.cuda.get_device_name(0), cc, archs, flush=True)
+assert torch.cuda.device_count() == 1 and cc == (7, 0), "Expected one visible GV100"
+assert "sm_70" in archs, "This PyTorch wheel lacks Volta kernels"
+x = torch.eye(64, device="cuda:0", dtype=torch.float16)
+q = (x @ x).reshape(1, 64, 1, 64)
+mask = torch.ones(1, 1, 1, 64, device=x.device, dtype=torch.bool)
+mask[..., -1] = False
+y = masked_sdpa(q, q, q, mask)
+assert torch.equal(q.reshape_as(x), x) and torch.isfinite(y).all().item()
+print("FP16 GEMM and masked SDPA OK")
+PY
+```
+
+进程只看得见该 UUID 对应的卡，因此服务内使用 `cuda:0`。
+首次部署可用下面的下载命令准备权重，已有相同文件时直接启动。
+
+```bash
+HF_HOME=./modelsweights .venv/bin/python -m scripts.download_models
+.venv/bin/irodori-tts-server \
+  --host 127.0.0.1 --port 8003 --model-id v4-large \
+  --llama-checkpoint-path ./modelsweights/Irodori-TTS-v4-Large \
+  --decoder-checkpoint-path ./modelsweights/Semantic-DACVAE-Japanese-32dim/weights.pth \
+  --storage-root ./storage/irodori_service \
+  --device cuda:0 --dtype float16 --codec-device cpu --codec-precision fp32 \
+  --max-seq-len 4096 --max-batch-size 1 --no-compile --cache-time-conditioning
+```
+
+服务在第一次合成时加载模型。在另一个终端发一次真实请求，再读取健康接口中的
+`loaded`、`cuda_peak_allocated_gib` 和 `cuda_peak_reserved_gib`。如要测热请求耗时，可再次提交同一句话。
+启用鉴权时，在该终端导出相同的 `FISH_TTS_API_KEY`。
+
+```bash
+curl -fsS http://127.0.0.1:8003/v1/audio/speech \
+  -H "Authorization: Bearer ${FISH_TTS_API_KEY:-}" -H 'Content-Type: application/json' \
+  -d '{"model":"v4-large","voice":"default","input":"今日はいい天気ですね。","response_format":"wav"}' \
+  -o /tmp/irodori-gv100.wav
+file /tmp/irodori-gv100.wav
+curl -fsS -H "Authorization: Bearer ${FISH_TTS_API_KEY:-}" http://127.0.0.1:8003/fishspeech/health
+```
 
 #### Mac 上的推理路径与性能
 
